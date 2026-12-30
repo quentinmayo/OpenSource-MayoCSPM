@@ -26,6 +26,32 @@ reverse proxy, DNS and TLS, set `PUBLIC_URL=https://your-host.example`, and recr
 the app. Browser mutations require exactly that origin. Never publish `.env`, a
 Docker socket, operator AWS profiles, or PostgreSQL credentials.
 
+### Behind a reverse proxy
+
+Sign-in limits are counted per caller address. Behind a proxy the app sees the
+proxy's address for every caller, so one person's wrong passwords would use up
+everyone's attempts. Set `TRUSTED_PROXIES` to the addresses or CIDR networks of
+**every** proxy tier between callers and the app, for example the Docker network
+of your ingress proxy and the address of a gateway in front of it:
+
+```sh
+TRUSTED_PROXIES=10.0.1.0/24,192.0.2.10
+```
+
+`X-Forwarded-For` is then read from the right, and the first address that is not
+a listed proxy is the caller. Each tier must append the address it received the
+request from and keep what the tier before it wrote. A proxy that replaces the
+header with its own peer hides callers behind the tier in front of it; configure
+that proxy to trust the outer tier's forwarded headers. The header is ignored
+when the socket peer is not listed. The app refuses to start if the list cannot
+be parsed or contains a `/0` network. IPv6 callers are grouped by /64.
+
+Each password hash holds 64 MiB. `PASSWORD_HASH_CONCURRENCY` (default 2) caps how
+many run at once; further sign-ins wait up to three seconds and then receive
+`503` with `Retry-After`. At start-up the app reads the container memory limit
+and refuses to start unless it holds that many hashes plus 224 MiB for the rest
+of the API process (352 MiB at the default, within the 384 MiB below).
+
 Compose caps the app at 384 MiB/0.5 CPU, worker at 512 MiB/0.5 CPU, and PostgreSQL
 at 384 MiB/0.5 CPU. These are runtime limits, not build-time or filesystem quotas.
 Deploy one app and one worker. The worker owns AWS access; the controller never

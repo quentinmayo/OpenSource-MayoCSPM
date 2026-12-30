@@ -28,9 +28,13 @@ require the configured exact Origin. HTTPS origins issue Secure cookies.
 
 Passwords use Argon2id. There is no public account registration or email-based
 recovery in this preview. Operators bootstrap the first account locally and
-workspace administrators create additional users. Login windows persist in the
-database. Configure proxy-aware rate limiting separately: the app deliberately
-does not trust arbitrary forwarded client-IP headers.
+workspace administrators create additional users. Sign-in limits persist in the
+database: 20 password checks per caller address and 10 failures per email from one
+address, every 15 minutes. No limit is keyed on an email alone, so guesses from
+elsewhere cannot lock an account's owner out. The caller address is the socket peer
+unless that peer is listed in `TRUSTED_PROXIES`; see
+[Deployment](DEPLOYMENT.md#behind-a-reverse-proxy). At most
+`PASSWORD_HASH_CONCURRENCY` Argon2 hashes (64 MiB each) run at once.
 
 Jobs persist in PostgreSQL. A database partial unique index permits only one
 queued/running job per connection. Workers claim through conditional writes,
