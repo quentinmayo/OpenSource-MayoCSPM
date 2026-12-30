@@ -45,11 +45,13 @@ from app.security import (
     email,
     encrypt,
     github_repo,
+    hash_password,
     issue,
     password_user,
-    passwords,
+    placeholder_hash,
     require_origin,
     strong_password,
+    validate_limits,
 )
 from app.service import audit, current_resources, effective_status, enqueue, graph, prune, save_snapshot
 
@@ -62,14 +64,16 @@ def bootstrap():
     if identity and password:
         with Session() as db:
             if not db.scalar(select(User).where(User.email == email(identity))):
-                db.add(User(email=email(identity), password=passwords.hash(strong_password(password))))
+                db.add(User(email=email(identity), password=hash_password(strong_password(password))))
                 db.commit()
 
 
 @asynccontextmanager
 async def lifespan(_):
     validate_configuration()
+    validate_limits()
     bootstrap()
+    placeholder_hash()
     yield
 
 
@@ -289,7 +293,7 @@ def add_member(workspace_id: int, body: MemberInput, request: Request, db=Depend
             raise HTTPException(409, "Instance account budget reached")
         if not body.password:
             raise HTTPException(422, "A new member requires a password of at least 14 characters")
-        user = User(email=body.email, password=passwords.hash(body.password))
+        user = User(email=body.email, password=hash_password(body.password))
         db.add(user)
         db.flush()
     member = db.scalar(select(Member).where(Member.user_id == user.id, Member.workspace_id == workspace_id))

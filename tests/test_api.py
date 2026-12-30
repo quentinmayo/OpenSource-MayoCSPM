@@ -42,9 +42,10 @@ def test_request_budget(client):
 
 
 def test_login_rate_limit(client):
-    for _ in range(20):
+    for _ in range(10):
         assert client.post("/api/auth/login", json={"email": "owner@example.com", "password": "wrong"}).status_code == 401
-    assert client.post("/api/auth/login", json={"email": "owner@example.com", "password": "wrong"}).status_code == 429
+    refused = client.post("/api/auth/login", json={"email": "owner@example.com", "password": "wrong"})
+    assert refused.status_code == 429 and refused.headers["Retry-After"] == "900"
 
 
 def test_demo_inventory_query_and_graph(populated):

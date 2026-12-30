@@ -2,18 +2,32 @@ import hashlib
 import os
 import re
 import secrets
+from contextlib import contextmanager
 from datetime import timedelta
+from functools import lru_cache
+from ipaddress import ip_address, ip_network
+from pathlib import Path
+from threading import BoundedSemaphore, Lock
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
 from cryptography.fernet import Fernet
 from fastapi import HTTPException, Request
-from sqlalchemy import select, update
+from sqlalchemy import delete, insert, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.db import Credential, LoginWindow, Member, User, now
 
-passwords = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=2)
+HASH_MEMORY_KIB = 65536
+passwords = PasswordHasher(time_cost=3, memory_cost=HASH_MEMORY_KIB, parallelism=2)
 ROLES = {"owner": 3, "admin": 2, "analyst": 1, "viewer": 0}
+# Every password check from one address counts, whatever its outcome. Failures are also counted for each
+# email-and-address pair. Nothing is counted for an email alone, so guesses cannot lock out its owner.
+ADDRESS_LIMIT, PAIR_LIMIT, WINDOW = 20, 10, timedelta(minutes=15)
+# Memory the API process needs besides password hashing: imports, two graph reads and one report import.
+RESERVED_MEMORY = 224 * 1024 * 1024
+HASH_WAIT_SECONDS = 3
+_slots, _slots_lock, _placeholder = {}, Lock(), None
 
 
 def digest(value):
@@ -72,28 +86,175 @@ def access(request, db, workspace_id, minimum="viewer"):
     return user, membership
 
 
-def verify_password(encoded, value):
+def hash_concurrency():
+    value = os.getenv("PASSWORD_HASH_CONCURRENCY", "2")
+    if not re.fullmatch(r"[1-9]\d?", value) or int(value) > 64:
+        raise ValueError("PASSWORD_HASH_CONCURRENCY must be a whole number from 1 to 64")
+    return int(value)
+
+
+def hash_slots():
+    count = hash_concurrency()
+    with _slots_lock:
+        if count not in _slots:
+            _slots[count] = BoundedSemaphore(count)
+        return _slots[count]
+
+
+@contextmanager
+def hashing():
+    """Each Argon2 hash holds 64 MiB. Without a cap, concurrent sign-ins could exceed the container's memory."""
+    slots = hash_slots()
+    if not slots.acquire(timeout=HASH_WAIT_SECONDS):
+        raise HTTPException(503, "Sign-in is busy; retry shortly", headers={"Retry-After": "2"})
     try:
-        return passwords.verify(encoded, value)
-    except (VerificationError, ValueError):
-        return False
+        yield
+    finally:
+        slots.release()
 
 
-def login_limit(request, db, identity):
-    # Socket peer only: arbitrary forwarded headers cannot bypass this window.
-    peer = request.client.host if request.client else "unknown"
-    keys = [digest("peer:" + peer), digest("email:" + identity)]
-    for key in keys:
-        row = db.get(LoginWindow, key)
-        if row and row.started > now() - timedelta(minutes=15):
-            if row.attempts >= 20:
-                raise HTTPException(429, "Too many attempts; retry after 15 minutes")
-            db.execute(update(LoginWindow).where(LoginWindow.key == key).values(attempts=LoginWindow.attempts + 1))
-        elif row:
-            row.started, row.attempts = now(), 1
-        else:
-            db.add(LoginWindow(key=key, attempts=1))
+def hash_password(value):
+    with hashing():
+        return passwords.hash(value)
+
+
+def verify_password(encoded, value):
+    with hashing():
+        try:
+            return passwords.verify(encoded, value)
+        except (VerificationError, ValueError):
+            return False
+
+
+def placeholder_hash():
+    # Checked for unknown accounts so they take as long as known ones. Made once, not per request.
+    global _placeholder
+    if _placeholder is None:
+        _placeholder = hash_password("unused-public-timing-placeholder")
+    return _placeholder
+
+
+def memory_limit():
+    """The container's memory limit in bytes, or None when there is none to read."""
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            value = Path(path).read_text().strip()
+        except OSError:
+            continue
+        if value.isdigit() and int(value) < 1 << 50:
+            return int(value)
+        return None
+    return None
+
+
+@lru_cache(maxsize=8)
+def _networks(value):
+    entries = [entry.strip() for entry in value.split(",") if entry.strip()]
+    if len(entries) > 64:
+        raise ValueError("TRUSTED_PROXIES lists at most 64 addresses or networks")
+    networks = []
+    for entry in entries:
+        try:
+            network = ip_network(entry, strict=False)
+        except ValueError:
+            raise ValueError("TRUSTED_PROXIES must list IP addresses or CIDR networks separated by commas") from None
+        if network.prefixlen == 0:
+            raise ValueError("TRUSTED_PROXIES must not trust every address (a /0 network)")
+        networks.append(network)
+    return tuple(networks)
+
+
+def trusted_proxies():
+    return _networks(os.getenv("TRUSTED_PROXIES", ""))
+
+
+def validate_limits():
+    """Refuse to start on a proxy list or a hashing budget that cannot be honoured."""
+    trusted_proxies()
+    needed, limit = hash_concurrency() * HASH_MEMORY_KIB * 1024 + RESERVED_MEMORY, memory_limit()
+    if limit is not None and needed > limit:
+        raise ValueError(f"PASSWORD_HASH_CONCURRENCY needs {needed >> 20} MiB with the rest of the API process, "
+                         f"but the container memory limit is {limit >> 20} MiB; lower one or raise the other")
+
+
+def _address(text):
+    text = text.strip()
+    if text.startswith("["):
+        text = text[1:].split("]")[0]
+    elif text.count(":") == 1:
+        text = text.split(":")[0]
+    try:
+        address = ip_address(text)
+    except ValueError:
+        return None
+    return address.ipv4_mapped if address.version == 6 and address.ipv4_mapped else address
+
+
+def client_address(request):
+    """The caller's address for sign-in limits.
+
+    The socket peer is used unless it is a listed proxy. Then X-Forwarded-For is read from the right, the end
+    each proxy appends to, and the first address that is not a listed proxy is the caller. Everything to its
+    left was supplied by the caller and is ignored. IPv6 callers are grouped by /64.
+    """
+    peer_text = request.client.host if request.client else "unknown"
+    caller, networks = _address(peer_text), trusted_proxies()
+    if caller is None:
+        return peer_text[:64]
+
+    def trusted(address):
+        return any(address.version == network.version and address in network for network in networks)
+
+    if trusted(caller):
+        headers = request.headers
+        values = headers.getlist("x-forwarded-for") if hasattr(headers, "getlist") else [headers.get("x-forwarded-for", "")]
+        for hop in reversed(",".join(values).split(",")):
+            address = _address(hop)
+            if address is None:
+                break
+            caller = address
+            if not trusted(address):
+                break
+    return str(ip_network((caller, 64), strict=False)) if caller.version == 6 else str(caller)
+
+
+def charge(db, name, limit):
+    """Count one attempt in a single statement, so concurrent requests cannot pass a limit together."""
+    key, cutoff = digest(name), now() - WINDOW
+    for _ in range(2):
+        if db.execute(update(LoginWindow).where(LoginWindow.key == key, LoginWindow.started > cutoff,
+                                                LoginWindow.attempts < limit)
+                      .values(attempts=LoginWindow.attempts + 1)).rowcount:
+            return True
+        if db.execute(update(LoginWindow).where(LoginWindow.key == key, LoginWindow.started <= cutoff)
+                      .values(started=now(), attempts=1)).rowcount:
+            return True
+        try:
+            with db.begin_nested():
+                db.execute(insert(LoginWindow).values(key=key, attempts=1, started=now()))
+            return True
+        except IntegrityError:
+            continue  # The row exists: at its limit, or another request has just created it.
+    return False
+
+
+def check_password(request, db, identity, encoded, password):
+    """Verify a password within the sign-in limits. Limits are charged before any hashing is done."""
+    address = client_address(request)
+    pair, cutoff = f"pair:{identity}|{address}", now() - WINDOW
+    refused = db.scalar(select(LoginWindow.key).where(LoginWindow.key == digest(pair), LoginWindow.started > cutoff,
+                                                      LoginWindow.attempts >= PAIR_LIMIT))
+    allowed = not refused and charge(db, "peer:" + address, ADDRESS_LIMIT)
     db.commit()
+    if not allowed:
+        raise HTTPException(429, "Too many attempts; retry after 15 minutes", headers={"Retry-After": "900"})
+    matched = verify_password(encoded, password)
+    if matched:
+        db.execute(delete(LoginWindow).where(LoginWindow.key == digest(pair)))
+    else:
+        charge(db, pair, 1 << 30)
+    db.commit()
+    return matched
 
 
 def cipher():
@@ -124,9 +285,7 @@ def password_login_enabled():
 def password_user(request, db, identity, password):
     if not password_login_enabled():
         raise HTTPException(403, "Password sign-in is disabled on this instance")
-    login_limit(request, db, identity)
     user = db.scalar(select(User).where(User.email == identity))
-    encoded = user.password if user else passwords.hash("unused-public-timing-placeholder")
-    if not verify_password(encoded, password) or not user:
+    if not check_password(request, db, identity, user.password if user else placeholder_hash(), password) or not user:
         raise HTTPException(401, "Email or password is incorrect")
     return user

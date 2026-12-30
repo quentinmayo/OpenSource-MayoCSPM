@@ -25,16 +25,15 @@ from app import db as store
 from app.db import AuthFlow, Credential, Identity, User, now
 from app.security import (
     authenticate,
+    check_password,
     decrypt,
     digest,
     email,
     encrypt,
     issue,
-    login_limit,
     password_login_enabled,
     password_user,
     require_origin,
-    verify_password,
 )
 
 router = APIRouter(prefix="/api/auth", tags=["Identity"])
@@ -271,8 +270,7 @@ def account(request: Request, db=Depends(database)):
 def link(body: Password, request: Request, response: Response, db=Depends(database)):
     user, credential = authenticate(request, db)
     require_origin(request)
-    login_limit(request, db, user.email)
-    if credential.kind != "session" or not verify_password(user.password, body.password):
+    if credential.kind != "session" or not check_password(request, db, user.email, user.password, body.password):
         raise HTTPException(403, "Sign in in the browser and confirm your current password")
     config = configured()
     if db.scalar(select(Identity).where(Identity.issuer == config["issuer"], Identity.user_id == user.id)):
@@ -289,9 +287,8 @@ def link(body: Password, request: Request, response: Response, db=Depends(databa
 def unlink(body: Password, request: Request, db=Depends(database)):
     user, credential = authenticate(request, db)
     require_origin(request)
-    login_limit(request, db, user.email)
     if (credential.kind != "session" or not password_login_enabled()
-            or not verify_password(user.password, body.password)):
+            or not check_password(request, db, user.email, user.password, body.password)):
         raise HTTPException(403, "Password login and password confirmation are required to unlink")
     config = configured()
     db.execute(delete(Identity).where(Identity.issuer == config["issuer"], Identity.user_id == user.id))
