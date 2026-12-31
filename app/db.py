@@ -178,3 +178,17 @@ class AuthFlow(Base):
     kind: Mapped[str] = mapped_column(String(16))
     payload: Mapped[dict] = mapped_column(JSON)
     expires: Mapped[datetime]
+
+
+class WorkerBeat(Base):
+    """When the worker last said it was running, so a stopped worker is visible."""
+    __tablename__ = "worker_beats"
+    name: Mapped[str] = mapped_column(String(32), primary_key=True)
+    seen: Mapped[datetime] = mapped_column(default=now)
+
+
+class SchemaMigration(Base):
+    __tablename__ = "schema_migrations"
+    version: Mapped[int] = mapped_column(primary_key=True, autoincrement=False)
+    name: Mapped[str] = mapped_column(String(200))
+    applied: Mapped[datetime] = mapped_column(default=now)

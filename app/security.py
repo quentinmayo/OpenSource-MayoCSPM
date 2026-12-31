@@ -8,6 +8,7 @@ from functools import lru_cache
 from ipaddress import ip_address, ip_network
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
+from urllib.parse import urlsplit
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
@@ -175,6 +176,29 @@ def validate_limits():
     if limit is not None and needed > limit:
         raise ValueError(f"PASSWORD_HASH_CONCURRENCY needs {needed >> 20} MiB with the rest of the API process, "
                          f"but the container memory limit is {limit >> 20} MiB; lower one or raise the other")
+
+
+def validate_settings():
+    """Refuse to start with an encryption key or public address that would fail or be unsafe later."""
+    key = os.getenv("ENCRYPTION_KEY", "")
+    if key:
+        try:
+            Fernet(key.encode())
+        except (ValueError, TypeError):
+            raise ValueError("ENCRYPTION_KEY must be a Fernet key: 32 random bytes, URL-safe base64 encoded") from None
+    public = os.getenv("PUBLIC_URL", "http://localhost:8010").rstrip("/")
+    try:
+        origin = urlsplit(public)
+        host, _ = origin.hostname, origin.port
+    except ValueError:
+        host, origin = None, None
+    if (not host or origin.scheme not in ("http", "https") or origin.username or origin.password or origin.path
+            or origin.query or origin.fragment):
+        raise ValueError("PUBLIC_URL must be the exact origin browsers use, such as https://cspm.example.com")
+    local = host in ("localhost", "127.0.0.1", "::1") or host.endswith(".localhost")
+    if origin.scheme == "http" and not local and os.getenv("ALLOW_INSECURE_PUBLIC_URL", "").lower() != "true":
+        raise ValueError("PUBLIC_URL must use https unless it is this machine; session cookies would travel "
+                         "unencrypted. Set ALLOW_INSECURE_PUBLIC_URL=true only on a private network")
 
 
 def _address(text):

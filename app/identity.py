@@ -25,7 +25,9 @@ from app import db as store
 from app.db import AuthFlow, Credential, Identity, User, now
 from app.security import (
     authenticate,
+    charge,
     check_password,
+    client_address,
     decrypt,
     digest,
     email,
@@ -247,6 +249,11 @@ def start(request: Request, code_challenge: str | None = Query(default=None, pat
     config = configured()
     if bool(code_challenge) != bool(state):
         raise HTTPException(422, "Native sign-in requires both a challenge and state")
+    # Pending sign-ins share one small table; without this one caller could fill it for everyone.
+    allowed = charge(db, "oidc:" + client_address(request), 20)
+    db.commit()
+    if not allowed:
+        raise HTTPException(429, "Too many sign-in attempts; retry after 15 minutes", headers={"Retry-After": "900"})
     try:
         url, binding = begin(db, config, mobile_challenge=code_challenge, mobile_state=state)
     except (ValueError, KeyError, TypeError, httpx.HTTPError):

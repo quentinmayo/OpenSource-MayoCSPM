@@ -282,3 +282,11 @@ def test_unlink_blocks_future_sso_and_global_revoke_preserves_scoped_api_key(pro
     assert client.get("/api/me").status_code == 401
     assert client.get("/api/me", headers={"Authorization": "Bearer " + mobile}).status_code == 401
     assert client.get(f"/api/workspaces/{wid}/summary", headers={"Authorization": "Bearer " + key}).status_code == 200
+
+
+def test_one_caller_cannot_use_up_every_pending_sign_in(provider):
+    client, _, _ = provider
+    for _ in range(20):
+        assert client.get("/api/auth/oidc/start", follow_redirects=False).status_code == 303
+    refused = client.get("/api/auth/oidc/start", follow_redirects=False)
+    assert refused.status_code == 429 and refused.headers["Retry-After"] == "900"

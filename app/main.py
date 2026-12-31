@@ -12,14 +12,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from app.checks import CHECKS
 from app.collectors import settings
 from app.db import (
     Audit,
-    Base,
     Connection,
     Credential,
     Finding,
@@ -27,8 +26,10 @@ from app.db import (
     Member,
     Resource,
     SavedQuery,
+    SchemaMigration,
     Session,
     User,
+    WorkerBeat,
     Workspace,
     engine,
     now,
@@ -36,6 +37,7 @@ from app.db import (
 from app.github import parse_sarif
 from app.identity import router as identity_router
 from app.identity import validate_configuration
+from app.migrations import MIGRATIONS, migrate
 from app.query import Parser, QueryError, execute, schema
 from app.relationships import GraphBusy, context_graph, graph_read, load_snapshot
 from app.security import (
@@ -52,14 +54,18 @@ from app.security import (
     require_origin,
     strong_password,
     validate_limits,
+    validate_settings,
 )
 from app.service import audit, current_resources, effective_status, enqueue, graph, prune, save_snapshot
 
 STATIC = Path(__file__).parent / "static"
+OWNED_WORKSPACE_LIMIT = 10      # per person; the instance holds 100
+ACCOUNT_CREATION_LIMIT = 50     # new accounts one administrator may create in 24 hours; the instance holds 1,000
+WORKER_SILENCE_SECONDS = 120
 
 
 def bootstrap():
-    Base.metadata.create_all(engine)
+    migrate(engine)
     identity, password = os.getenv("BOOTSTRAP_EMAIL"), os.getenv("BOOTSTRAP_PASSWORD")
     if identity and password:
         with Session() as db:
@@ -71,6 +77,7 @@ def bootstrap():
 @asynccontextmanager
 async def lifespan(_):
     validate_configuration()
+    validate_settings()
     validate_limits()
     bootstrap()
     placeholder_hash()
@@ -211,8 +218,20 @@ def job_json(row):
             "resource_count": row.resource_count, "assessment": row.assessment}
 
 
-def finding_json(row):
-    return {"id": row.id, "connection_id": row.connection_id, "resource_uid": row.resource_uid,
+def latest_scan_times(db, workspace_id):
+    """When each connection's current snapshot was started, to tell which findings it still reported."""
+    return dict(db.execute(select(Connection.id, Job.created).join(Job, Job.id == Connection.latest_job_id)
+                           .where(Connection.workspace_id == workspace_id)).all())
+
+
+def worker_state(db):
+    seen = db.scalar(select(WorkerBeat.seen).where(WorkerBeat.name == "worker"))
+    return {"alive": bool(seen and seen > now() - timedelta(seconds=WORKER_SILENCE_SECONDS)), "last_seen": seen}
+
+
+def finding_json(row, scans=None):
+    started = (scans or {}).get(row.connection_id)
+    return {"in_latest_scan": None if started is None else row.last_seen >= started, "id": row.id, "connection_id": row.connection_id, "resource_uid": row.resource_uid,
             "check_id": row.check_id, "title": row.title, "severity": row.severity, "score": row.score,
             "reasons": row.reasons, "evidence": row.evidence, "remediation": row.remediation, "reference": row.reference,
             "status": effective_status(row), "first_seen": row.first_seen, "last_seen": row.last_seen,
@@ -223,6 +242,26 @@ def finding_json(row):
 def health(db=Depends(database)):
     db.execute(select(1))
     return {"status": "ok", "version": app.version}
+
+
+@app.get("/ready", include_in_schema=False)
+def ready():
+    """Whether this deployment can do its whole job. Use it as the gate after a deploy; /health is liveness only."""
+    checks = {"database": "ok", "schema": "ok", "worker": "ok"}
+    try:
+        with Session() as db:
+            db.execute(text("select 1"))
+            applied = set(db.scalars(select(SchemaMigration.version)))
+            if applied != {version for version, _, _ in MIGRATIONS}:
+                checks["schema"] = "does not match this release"
+            seen = worker_state(db)
+            if not seen["alive"]:
+                checks["worker"] = (f"not seen for more than {WORKER_SILENCE_SECONDS} seconds" if seen["last_seen"]
+                                    else "never seen")
+    except DBAPIError:
+        checks.update(database="unavailable", schema="unknown", worker="unknown")
+    done = all(value == "ok" for value in checks.values())
+    return JSONResponse({"ready": done, "checks": checks}, status_code=200 if done else 503)
 
 
 @app.post("/api/auth/login")
@@ -264,6 +303,9 @@ def new_workspace(body: Named, request: Request, db=Depends(database)):
     user, credential = authenticate(request, db)
     if credential.kind != "session":
         raise HTTPException(403, "Sign in to create a workspace")
+    if db.scalar(select(func.count()).select_from(Member).where(Member.user_id == user.id,
+                                                              Member.role == "owner")) >= OWNED_WORKSPACE_LIMIT:
+        raise HTTPException(409, f"One person can own at most {OWNED_WORKSPACE_LIMIT} workspaces")
     if db.scalar(select(func.count()).select_from(Workspace)) >= 100:
         raise HTTPException(409, "Instance workspace budget reached")
     workspace = Workspace(name=body.name.strip())
@@ -293,9 +335,14 @@ def add_member(workspace_id: int, body: MemberInput, request: Request, db=Depend
             raise HTTPException(409, "Instance account budget reached")
         if not body.password:
             raise HTTPException(422, "A new member requires a password of at least 14 characters")
+        if db.scalar(select(func.count()).select_from(Audit).where(
+                Audit.actor == actor.email, Audit.action == "account.created",
+                Audit.created > now() - timedelta(hours=24))) >= ACCOUNT_CREATION_LIMIT:
+            raise HTTPException(429, "Daily budget for creating new accounts reached; retry tomorrow")
         user = User(email=body.email, password=hash_password(body.password))
         db.add(user)
         db.flush()
+        audit(db, workspace_id, actor.email, "account.created", {"email": body.email})
     member = db.scalar(select(Member).where(Member.user_id == user.id, Member.workspace_id == workspace_id))
     if member:
         if member.role == "owner":
@@ -406,7 +453,11 @@ async def upload_sarif(workspace_id: int, connection_id: int, request: Request, 
     job = Job(workspace_id=workspace_id, connection_id=connection.id, status="running", action="import")
     db.add(job)
     db.flush()
-    save_snapshot(db, job, snapshot)
+    try:
+        save_snapshot(db, job, snapshot)
+    except ValueError:
+        db.rollback()
+        raise HTTPException(409, "Report would exceed a workspace budget; review and resolve existing findings") from None
     audit(db, workspace_id, actor.email, "sarif.imported", {"job_id": job.id})
     prune(db)
     db.commit()
@@ -447,7 +498,8 @@ def findings(workspace_id: int, request: Request, status: Literal["open", "accep
     elif status:
         query = query.where(Finding.status == status)
     total = db.scalar(select(func.count()).select_from(query.subquery()))
-    return {"total": total, "items": [finding_json(f) for f in db.scalars(query.order_by(Finding.score.desc(), Finding.id)
+    scans = latest_scan_times(db, workspace_id)
+    return {"total": total, "items": [finding_json(f, scans) for f in db.scalars(query.order_by(Finding.score.desc(), Finding.id)
                                                                        .offset(offset).limit(limit))]}
 
 
@@ -460,13 +512,13 @@ def accept(workspace_id: int, finding_id: int, body: Acceptance, request: Reques
     row.status, row.accepted_until, row.acceptance_reason = "accepted", now() + timedelta(days=body.days), body.reason
     audit(db, workspace_id, actor.email, "finding.accepted", {"finding_id": row.id, "days": body.days, "reason": body.reason})
     db.commit()
-    return finding_json(row)
+    return finding_json(row, latest_scan_times(db, workspace_id))
 
 
 @app.get("/api/workspaces/{workspace_id}/graph")
 def relationships(workspace_id: int, request: Request, db=Depends(database)):
     access(request, db, workspace_id)
-    with graph_read(db):
+    with graph_read(db, workspace_id):
         return graph(db, workspace_id)
 
 
@@ -476,7 +528,7 @@ def relationship_context(workspace_id: int, request: Request,
                          direction: Literal["out", "in", "both"] = "both",
                          depth: int = Query(default=2, ge=1, le=4), db=Depends(database)):
     access(request, db, workspace_id)
-    with graph_read(db):
+    with graph_read(db, workspace_id):
         result = context_graph(load_snapshot(db, workspace_id), node_id, direction, depth)
     if result is None:
         raise HTTPException(404, "Node is unavailable in this workspace's bounded current graph")
@@ -493,7 +545,7 @@ def query_schema(workspace_id: int, request: Request, db=Depends(database)):
 def query_graph(workspace_id: int, body: GraphQuery, request: Request, db=Depends(database)):
     access(request, db, workspace_id)
     try:
-        with graph_read(db):
+        with graph_read(db, workspace_id):
             return execute(db, workspace_id, body.expression)
     except QueryError as exc:
         raise HTTPException(422, str(exc)) from None
@@ -583,8 +635,11 @@ def summary(workspace_id: int, request: Request, db=Depends(database)):
     connections = list(db.scalars(select(Connection).where(Connection.workspace_id == workspace_id)))
     latest = list(db.scalars(select(Job).where(Job.workspace_id == workspace_id,
                                               Job.id.in_([c.latest_job_id for c in connections if c.latest_job_id]))))
+    newest = select(func.max(Job.id)).where(Job.workspace_id == workspace_id).group_by(Job.connection_id)
+    attempts = list(db.scalars(select(Job).where(Job.id.in_(newest)).order_by(Job.id)))
     return {"resource_count": sum(kinds.values()), "resource_kinds": kinds, "open_findings": sum(severities.values()),
             "severities": severities, "connection_count": len(connections), "latest_scans": [job_json(j) for j in latest],
+            "latest_attempts": [job_json(j) for j in attempts], "worker": worker_state(db),
             "limits": {"connections": 10, "resources_per_scan": 5000, "api_calls_per_scan": 1000,
                        "graph_nodes": 1000, "minimum_schedule_hours": 1, "request_mib": 2,
                        "findings_per_workspace": 50000, "audit_days": 30, "terminal_jobs_per_connection": 50},

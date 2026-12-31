@@ -4,6 +4,7 @@ import tempfile
 os.environ["MAYOCSPM_STATE_DIR"] = tempfile.mkdtemp(prefix="mayocspm-tests-")
 os.environ["DATABASE_URL"] = os.getenv("MAYOCSPM_TEST_DATABASE_URL", "sqlite://")
 os.environ["PUBLIC_URL"] = "http://testserver"
+os.environ["ALLOW_INSECURE_PUBLIC_URL"] = "true"
 os.environ["AWS_EC2_METADATA_DISABLED"] = "true"
 os.environ["BOOTSTRAP_EMAIL"] = "owner@example.com"
 os.environ["BOOTSTRAP_PASSWORD"] = "local-fixture-password-only"
