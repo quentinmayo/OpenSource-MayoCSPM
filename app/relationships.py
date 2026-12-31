@@ -6,7 +6,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from ipaddress import ip_network
-from threading import BoundedSemaphore
+from threading import BoundedSemaphore, Lock
 from time import monotonic
 
 from sqlalchemy import Text, cast, func, select
@@ -33,6 +33,7 @@ RELATIONS = {
     "REPORTED": "source reported finding",
 }
 READ_SLOTS = BoundedSemaphore(2)
+_reading, _reading_lock = set(), Lock()
 
 
 class GraphBusy(Exception):
@@ -40,10 +41,13 @@ class GraphBusy(Exception):
 
 
 @contextmanager
-def graph_read(db):
-    """No waiting queue: cap graph memory/CPU concurrency per API process."""
-    if not READ_SLOTS.acquire(blocking=False):
-        raise GraphBusy
+def graph_read(db, workspace_id=None):
+    """No waiting queue: two graph reads per API process, and one at a time for any workspace."""
+    with _reading_lock:
+        if workspace_id in _reading or not READ_SLOTS.acquire(blocking=False):
+            raise GraphBusy
+        if workspace_id is not None:
+            _reading.add(workspace_id)
     driver = None
     try:
         if db.bind.dialect.name == "postgresql":
@@ -56,6 +60,8 @@ def graph_read(db):
     finally:
         if driver is not None:
             driver.set_progress_handler(None, 0)
+        with _reading_lock:
+            _reading.discard(workspace_id)
         READ_SLOTS.release()
 
 

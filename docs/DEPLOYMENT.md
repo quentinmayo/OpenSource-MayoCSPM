@@ -137,3 +137,32 @@ resource counts and token decryption without printing tokens. Choose backup
 retention and validate quota/free space; this preview does not automate backups
 or promise a tested upgrade/restore contract. `docker compose down` preserves
 volumes; `down -v` permanently removes this stack's named volumes.
+
+## Checking a deployment
+
+`/health` answers when the web process can reach the database; use it for the container health check.
+`/ready` answers 200 only when the database is reachable, the schema matches this release, and the scan
+worker has reported in during the last two minutes; otherwise it answers 503 and names what is wrong. Use
+`/ready` as the gate after a release and for monitoring. A stopped worker does not take the site down, but
+no scans run, and the overview says so.
+
+Start-up stops with a message when a setting would fail or be unsafe later:
+
+- `ENCRYPTION_KEY` must be a Fernet key (what `scripts/setup.sh` generates).
+- `PUBLIC_URL` must be the exact origin browsers use, with no path. It must be `https://` unless the host
+  is this machine (`localhost`, `127.0.0.1`). On a private network without TLS, set
+  `ALLOW_INSECURE_PUBLIC_URL=true`; session cookies then travel unencrypted.
+
+## Schema changes
+
+New tables are created at start-up. Any other schema change is a numbered entry in `app/migrations.py`,
+applied once, in order, inside a transaction, and recorded in the `schema_migrations` table. A release
+refuses to start on a database that a newer release has already changed. Take a database backup before a
+release that adds a migration; going back means restoring that backup and the previous image.
+
+## Shared limits
+
+One worker runs scans. It takes the oldest queued scan of the workspace that has waited longest, so a
+workspace with many connections cannot hold it. One person can own 10 workspaces, one administrator can
+create 50 new accounts in 24 hours, a workspace can run one relationship-graph read at a time, and one
+caller address can start 20 single sign-on attempts in 15 minutes.
